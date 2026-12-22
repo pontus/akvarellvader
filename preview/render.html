@@ -1,0 +1,184 @@
+<!DOCTYPE html>
+<html lang="sv">
+<head><meta charset="utf-8"><title>Akvarellväder – rendera bilder</title></head>
+<body>
+<p id="log">Startar…</p>
+<script src="engine.js"></script>
+<script>
+// Renders every image the Watch Face Format version needs and posts them to the local server.
+const log = m => document.getElementById('log').textContent = m;
+async function post(name, canvas) {
+  const blob = await canvas.convertToBlob({ type: 'image/png' });
+  const r = await fetch('/' + name, { method: 'PUT', body: blob });
+  if (!r.ok) throw new Error('upload failed ' + name);
+}
+const FAMILY = { fair: 'clear', grey: 'cloudy', dark: 'fog' };
+const GROUND = { bare: 6, snow: -1, frozen: -5 };
+const PHASES_ = location.search.includes('night') ? ['night'] : ['dawn', 'day', 'dusk', 'night'];
+
+function starsOn(ctx) {
+  const r = new Rng(42);
+  for (let i = 0; i < 40; i++) {
+    const x = r.range(0, S), y = r.range(0, S * 0.48), s = r.range(0.6, 1.5), a = r.range(0.35, 0.7);
+    ctx.fillStyle = `rgba(250,245,225,${a})`; ctx.beginPath(); ctx.arc(x, y, s, 0, 6.28); ctx.fill();
+  }
+}
+
+async function backgrounds() {
+  for (const phase of PHASES_) for (const fam in FAMILY) for (const g in GROUND) {
+    const temp = GROUND[g];
+    const w = { kind: FAMILY[fam], phase, temp, snowCover: temp <= 0, frozen: temp <= -2 };
+    const sc = paintScene(w);
+    if (phase === 'night' && fam === 'fair') starsOn(sc.canvas.getContext('2d'));
+    log(`bg_${phase}_${fam}_${g}`);
+    await post(`bg_${phase}_${fam}_${g}.png`, sc.canvas);
+  }
+}
+
+function crop(src, w, h) {   // sprites are already their own size; just make sure they are canvases
+  const c = new OffscreenCanvas(Math.ceil(w), Math.ceil(h)); c.getContext('2d').drawImage(src, 0, 0); return c;
+}
+
+async function clouds() {
+  const tones = { light: 0.05, mid: 0.3, dark: 0.55 };
+  const widths = [0.62, 0.5, 0.42];
+  for (const night of [false, true]) for (const tone in tones) {
+    const dark = tones[tone];
+    const P = palette({ kind: tone === 'light' ? 'partly' : 'cloudy', phase: night ? 'night' : 'day', snowCover: false });
+    const nightK = night ? 0.55 : 0;
+    const cCol = mix(mix(PAPER, hex('#5d6677'), dark), hex('#2a3048'), nightK);
+    const cShade = mix(mix(P.top, hex('#4a5163'), 0.4 + dark * 0.4), hex('#1d2238'), nightK);
+    for (let i = 0; i < widths.length; i++) {
+      const cw = S * widths[i], ch = cw * 0.4;
+      const img = paintCloud(100 + i, cw, ch, cCol, cShade);
+      log(`cloud_${tone}_${night ? 'night' : 'day'}_${i}`);
+      await post(`cloud_${tone}_${night ? 'night' : 'day'}_${i}.png`, crop(img, cw, ch));
+    }
+  }
+  for (const night of [false, true]) {
+    const P = palette({ kind: 'fog', phase: night ? 'night' : 'day', snowCover: false });
+    for (let i = 0; i < 2; i++) {
+      const fw = S * (i ? 0.9 : 1.15), fh = S * 0.16;
+      await post(`fog_${night ? 'night' : 'day'}_${i}.png`, crop(paintFog(200 + i, fw, fh, mix(PAPER, P.top, 0.1)), fw, fh));
+    }
+  }
+}
+
+// ---- seamless animation loops ------------------------------------------------
+const WATER_Y = S * 0.68, LAKE_B = S * 0.775;
+
+function snowFrames(n, T, fps, seed) {
+  const r = new Rng(seed), flakes = [];
+  for (let i = 0; i < n; i++) flakes.push({ x: r.range(-60, S + 20), y: r.range(-10, S), z: r.range(0.25, 1), off: r.next(), ph: r.range(0, 6.28) });
+  const frames = [], N = Math.round(T * fps);
+  for (let f = 0; f < N; f++) {
+    const c = new OffscreenCanvas(S, S), ctx = c.getContext('2d');
+    for (const p of flakes) {
+      const life = ((f / N) + p.off) % 1;          // each flake lives one loop, fading in and out
+      const v = 10 + p.z * 26, dist = v * T;
+      const y = p.y + (life - 0.5) * dist;
+      const x = p.x + (life - 0.5) * dist * 0.35 + Math.sin(life * 6.283 * 2 + p.ph) * 5;
+      const a = Math.sin(life * Math.PI);
+      const s = 0.8 + p.z * 2.2;
+      ctx.fillStyle = `rgba(95,110,140,${0.22 * p.z * a})`; ctx.beginPath(); ctx.arc(x, y, s * 1.6, 0, 6.28); ctx.fill();
+      ctx.fillStyle = `rgba(255,255,255,${(0.55 + 0.4 * p.z) * a})`; ctx.beginPath(); ctx.arc(x, y, s, 0, 6.28); ctx.fill();
+    }
+    frames.push(c);
+  }
+  return frames;
+}
+
+function rainFrames(n, T, fps, seed, light, night, ripplesN) {
+  const r = new Rng(seed), H = S + 80, drops = [], rip = [];
+  for (let i = 0; i < n; i++) { const z = r.range(0.25, 1); drops.push({ x: r.range(-60, S + 20), y0: r.range(0, H), z, k: z > 0.6 ? 2 : 1 }); }
+  for (let i = 0; i < ripplesN; i++) rip.push({ x: r.range(10, S - 10), y: r.range(WATER_Y + 3, LAKE_B - 2), off: r.next() });
+  const frames = [], N = Math.round(T * fps), slant = 0.12;
+  for (let f = 0; f < N; f++) {
+    const t = f / N, c = new OffscreenCanvas(S, S), ctx = c.getContext('2d');
+    ctx.lineCap = 'round';
+    for (const d of drops) {
+      const y = ((d.y0 + d.k * H * t) % H) - 40;    // whole number of screen heights per loop: seamless
+      const x = d.x + y * slant;
+      const len = (light ? 3 : 7) + d.z * (light ? 4 : 12);
+      ctx.strokeStyle = night ? `rgba(200,210,235,${0.25 + 0.3 * d.z})` : `rgba(70,85,115,${0.2 + 0.35 * d.z})`;
+      ctx.lineWidth = 0.6 + d.z * 0.9;
+      ctx.beginPath(); ctx.moveTo(x, y); ctx.lineTo(x - slant * len, y - len); ctx.stroke();
+    }
+    for (const q of rip) {
+      const a = ((t + q.off) % 1) / 0.55;
+      if (a >= 1) continue;
+      ctx.strokeStyle = rgba(PAPER, 0.6 * (1 - a)); ctx.lineWidth = 0.8;
+      ctx.beginPath(); ctx.ellipse(q.x, q.y, 1 + a * 7, 0.4 + a * 2, 0, 0, 6.28); ctx.stroke();
+    }
+    frames.push(c);
+  }
+  return frames;
+}
+
+function flashFrames() {
+  const r = new Rng(9), pts = [];
+  let x = S * 0.62, y = S * 0.08;
+  while (y < S * 0.58) { pts.push([x, y]); x += r.range(-14, 14); y += r.range(8, 22); }
+  const mk = (flash, bolt) => {
+    const c = new OffscreenCanvas(S, S), ctx = c.getContext('2d');
+    if (flash) { ctx.fillStyle = `rgba(255,252,240,${flash * 0.45})`; ctx.fillRect(0, 0, S, S); }
+    if (bolt) {
+      ctx.strokeStyle = `rgba(255,250,225,${bolt})`; ctx.lineWidth = 2;
+      ctx.beginPath(); pts.forEach(([px, py], i) => i ? ctx.lineTo(px, py) : ctx.moveTo(px, py)); ctx.stroke();
+    }
+    return c;
+  };
+  return [mk(0, 0), mk(1, 1), mk(0.6, 0.8), mk(0.2, 0), mk(0.7, 0.9), mk(0.35, 0), mk(0.1, 0)];
+}
+
+async function postFrames(name, frames) {
+  for (let i = 0; i < frames.length; i++) await post(`${name}__${String(i).padStart(3, '0')}.png`, frames[i]);
+}
+
+async function animations() {
+  log('snow'); await postFrames('anim_snow_light', snowFrames(90, 4, 10, 11));
+  await postFrames('anim_snow_heavy', snowFrames(230, 4, 10, 12));
+  for (const night of [false, true]) {
+    const tag = night ? 'night' : 'day';
+    log('rain ' + tag);
+    await postFrames(`anim_rain_${tag}`, rainFrames(170, 1.6, 15, 21, false, night, 10));
+    await postFrames(`anim_drizzle_${tag}`, rainFrames(70, 2.4, 15, 22, true, night, 4));
+  }
+  await postFrames('anim_flash', flashFrames());
+}
+
+async function ambient() {
+  const sc = paintScene({ kind: 'clear', phase: 'day', temp: 5, snowCover: false, frozen: false });
+  const c = new OffscreenCanvas(S, S), ctx = c.getContext('2d');
+  ctx.strokeStyle = 'rgba(150,150,160,0.55)'; ctx.lineWidth = 1;
+  for (const rg of [sc.mtn, sc.hill]) { ctx.beginPath(); rg.slice(0, -2).forEach((p, i) => i ? ctx.lineTo(p.x, p.y) : ctx.moveTo(p.x, p.y)); ctx.stroke(); }
+  ctx.strokeStyle = 'rgba(150,150,160,0.3)'; ctx.beginPath(); ctx.moveTo(0, sc.waterY); ctx.lineTo(S, sc.waterY); ctx.stroke();
+  await post('ambient_lines.png', c);
+}
+
+// Soft watercolor "lifted" patches behind the date/weather lines, for contrast.
+async function plates() {
+  const W = 400, Hh = 110;
+  for (const [name, col, a] of [['plate_light', PAPER, 0.075], ['plate_dark', hex('#1b2036'), 0.065]]) {
+    const c = new OffscreenCanvas(W, Hh), ctx = c.getContext('2d'), r = new Rng(name.length * 31);
+    for (let i = 0; i < 3; i++)
+      wash(ctx, circlePoly(W / 2 + r.range(-20, 20), Hh / 2, W * 0.4, 14, 0.07, Hh / W * 0.8), col, r,
+        { passes: 14, alpha: a, jitter: 3, soft: 9 });
+    await post(name + '.png', c);
+  }
+}
+
+(async () => {
+  try {
+    const only = location.hash.slice(1);
+    if (!only || only === 'bg') await backgrounds();
+    if (!only || only === 'clouds') await clouds();
+    if (!only || only === 'anim') await animations();
+    if (!only || only === 'ambient') await ambient();
+    if (!only || only === 'plates') await plates();
+    log('KLAR');
+  } catch (e) { log('FEL: ' + e.message); }
+})();
+</script>
+</body>
+</html>

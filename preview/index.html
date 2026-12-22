@@ -1,0 +1,291 @@
+<!DOCTYPE html>
+<html lang="sv">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Akvarellväder – förhandsvisning av urtavla</title>
+<meta name="claude:search" content="Interactive preview of a round smartwatch face painted in a watercolor style: mountains, spruce forest, a lake and a small red cottage under an animated sky. Switch between weather types (clear, cloudy, fog, drizzle, rain, snow, thunder) and times of day to see snowfall, rain, drifting clouds and lightning animate over the painting. A Wear OS weather watch face mock-up.">
+
+<style>
+  :root { --bg:#ece6da; --ink:#2b3140; --muted:#6b6457; --line:#d4cbb9; }
+  * { box-sizing: border-box; }
+  body { margin:0; background:var(--bg); color:var(--ink); font:15px/1.5 Georgia, "Times New Roman", serif; }
+  main { max-width: 980px; margin: 0 auto; padding: 32px 20px 48px; display:grid; grid-template-columns: minmax(300px, 480px) 1fr; gap: 40px; align-items:start; }
+  @media (max-width: 820px) { main { grid-template-columns: 1fr; } }
+  h1 { font-weight: normal; font-size: 30px; margin: 0 0 4px; letter-spacing: .01em; }
+  p.lead { margin: 0 0 22px; color: var(--muted); }
+  .watch { position: relative; width: 100%; aspect-ratio: 1; border-radius: 50%; padding: 18px; background: radial-gradient(circle at 35% 30%, #4a4a4f, #18181b 70%); box-shadow: 0 18px 40px rgba(40,30,20,.35), inset 0 0 0 3px #0c0c0e; }
+  canvas { display:block; width:100%; height:100%; border-radius:50%; background:#000; }
+  .panel h2 { font-weight: normal; font-size: 13px; text-transform: uppercase; letter-spacing: .12em; color: var(--muted); margin: 22px 0 8px; }
+  .panel h2:first-child { margin-top: 0; }
+  .chips { display:flex; flex-wrap:wrap; gap:6px; }
+  .chips button { font: inherit; font-size: 14px; padding: 6px 12px; border-radius: 999px; border:1px solid var(--line); background: #f7f3ea; color: var(--ink); cursor:pointer; }
+  .chips button:hover { border-color:#b9ad96; }
+  .chips button[aria-pressed="true"] { background: var(--ink); color: #f7f3ea; border-color: var(--ink); }
+  label.row { display:grid; grid-template-columns: 90px 1fr 56px; align-items:center; gap:10px; font-size:14px; margin: 6px 0; }
+  label.row output { text-align:right; font-variant-numeric: tabular-nums; }
+  input[type=range] { width:100%; accent-color: var(--ink); }
+  .note { font-size: 13px; color: var(--muted); margin-top: 22px; border-top:1px solid var(--line); padding-top: 14px; }
+</style>
+</head>
+<body>
+<main>
+  <div>
+    <div class="watch"><canvas id="face" width="450" height="450" aria-label="Urtavla med akvarellandskap"></canvas></div>
+  </div>
+  <div class="panel">
+    <h1>Akvarellväder</h1>
+    <p class="lead">Förhandsvisning av urtavlan. Landskapet målas om med akvarellteknik när väder eller tid på dygnet ändras; nederbörd, moln och dimma animeras ovanpå.</p>
+
+    <h2>Väder</h2>
+    <div class="chips" id="weather"></div>
+
+    <h2>Tid på dygnet</h2>
+    <div class="chips" id="phase"></div>
+
+    <h2>Förhållanden</h2>
+    <label class="row">Temperatur <input type="range" id="temp" min="-20" max="30" value="-3"><output id="tempOut"></output></label>
+    <label class="row">Vind <input type="range" id="wind" min="0" max="20" value="4"><output id="windOut"></output></label>
+    <label class="row">Intensitet <input type="range" id="inten" min="0" max="100" value="55"><output id="intenOut"></output></label>
+
+    <h2>Läge</h2>
+    <div class="chips" id="mode"></div>
+
+    <p class="note">Snötäcke visas vid snöfall eller minusgrader, och sjön fryser under −2°. På klockan hämtas vädret från Open-Meteo för din position eller en vald ort, var 30:e minut.</p>
+  </div>
+</main>
+
+<script src="engine.js"></script>
+<script>
+// ---------------------------------------------------------------------------
+// Weather model + animation
+// ---------------------------------------------------------------------------
+const KINDS = [
+  ['clear', 'Klart'], ['partly', 'Halvklart'], ['cloudy', 'Mulet'], ['fog', 'Dimma'],
+  ['drizzle', 'Duggregn'], ['rain', 'Regn'], ['snow', 'Snö'], ['thunder', 'Åska'],
+];
+const PHASE_NAMES = [['dawn', 'Gryning'], ['day', 'Dag'], ['dusk', 'Skymning'], ['night', 'Natt']];
+
+const state = { kind: 'snow', phase: 'day', temp: -3, wind: 4, intensity: 0.55, ambient: false };
+
+function weather() {
+  return { ...state,
+    snowCover: state.kind === 'snow' || state.temp <= 0,
+    frozen: state.temp <= -2 };
+}
+
+let scene = null, sceneKey = '', clouds = [], fogs = [], particles = [], ripples = [], flash = 0, bolt = null, nextBolt = 3;
+
+function rebuild() {
+  const w = weather();
+  const key = [w.kind, w.phase, w.snowCover, w.frozen].join('|');
+  if (key === sceneKey) return;
+  sceneKey = key;
+  scene = paintScene(w);
+  const P = scene.P, r = new Rng(42);
+
+  // clouds
+  const nClouds = { clear: 0, partly: 3, cloudy: 6, fog: 2, drizzle: 6, rain: 7, snow: 6, thunder: 7 }[w.kind];
+  const dark = ['rain', 'thunder', 'drizzle'].includes(w.kind) ? 0.55 : w.kind === 'snow' || w.kind === 'cloudy' ? 0.3 : 0.05;
+  const nightK = w.phase === 'night' ? 0.55 : 0;
+  const cCol = mix(mix(PAPER, hex('#5d6677'), dark), hex('#2a3048'), nightK);
+  const cShade = mix(mix(P.top, hex('#4a5163'), 0.4 + dark * 0.4), hex('#1d2238'), nightK);
+  clouds = [];
+  for (let i = 0; i < nClouds; i++) {
+    const cw = S * r.range(0.4, 0.65), ch = cw * 0.4;
+    clouds.push({ img: paintCloud(100 + i, cw, ch, cCol, cShade), x: r.range(-cw, S), y: r.range(-0.04, 0.36) * S, k: r.range(0.6, 1.2) });
+  }
+  fogs = [];
+  if (w.kind === 'fog') for (let i = 0; i < 5; i++) {
+    const fw = S * r.range(0.8, 1.2), fh = S * 0.16;
+    fogs.push({ img: paintFog(200 + i, fw, fh, mix(PAPER, P.top, 0.1)), x: r.range(-fw, S), y: S * r.range(0.42, 0.85), k: r.range(0.5, 1) });
+  }
+  // stars
+  stars = [];
+  if (w.phase === 'night' && P.over < 0.5) for (let i = 0; i < 40; i++) stars.push({ x: r.range(0, S), y: r.range(0, S * 0.48), p: r.range(0, 6.28), s: r.range(0.6, 1.5) });
+  makeParticles();
+}
+let stars = [];
+
+function makeParticles() {
+  const r = new Rng(77), k = state.kind, n0 = state.intensity;
+  particles = [];
+  let n = 0;
+  if (k === 'snow') n = 40 + n0 * 220;
+  else if (k === 'rain' || k === 'thunder') n = 40 + n0 * 200;
+  else if (k === 'drizzle') n = 30 + n0 * 80;
+  for (let i = 0; i < n; i++) particles.push(spawn(r, true));
+}
+const pr = new Rng(3);
+function spawn(r, anywhere) {
+  const z = r.range(0.25, 1);
+  return { x: r.range(-40, S + 40), y: anywhere ? r.range(-20, S) : r.range(-30, -5), z,
+           ground: r.range(S * 0.6, S * 1.02), ph: r.range(0, 6.28) };
+}
+
+function frame(ctx, t, dt) {
+  const w = weather(), P = scene.P;
+  if (state.ambient) return drawAmbient(ctx);
+  ctx.drawImage(scene.canvas, 0, 0);
+
+  // stars
+  for (const s of stars) {
+    ctx.fillStyle = `rgba(250,245,225,${0.35 + 0.35 * Math.sin(t * 1.7 + s.p)})`;
+    ctx.beginPath(); ctx.arc(s.x, s.y, s.s, 0, 6.28); ctx.fill();
+  }
+  // lake sparkle on clear days
+  if ((w.kind === 'clear' || w.kind === 'partly') && !w.frozen && w.phase !== 'night') {
+    for (let i = 0; i < 14; i++) {
+      const a = Math.sin(t * 2.3 + i * 12.9) ;
+      if (a < 0.4) continue;
+      const x = (i * 97 + 31) % S, y = scene.waterY + 6 + ((i * 37) % 30);
+      ctx.strokeStyle = rgba(PAPER, (a - 0.4) * 1.2); ctx.lineWidth = 1.2;
+      ctx.beginPath(); ctx.moveTo(x, y); ctx.lineTo(x + 6, y); ctx.stroke();
+    }
+  }
+  // clouds
+  const drift = 3 + state.wind * 1.6;
+  for (const c of clouds) {
+    c.x += drift * c.k * dt;
+    if (c.x > S + 10) c.x = -c.img.width - 10;
+    ctx.drawImage(c.img, c.x, c.y);
+  }
+  // lightning
+  if (w.kind === 'thunder') {
+    nextBolt -= dt;
+    if (nextBolt <= 0) {
+      nextBolt = pr.range(3, 9); flash = 1;
+      const pts = []; let x = pr.range(S * 0.2, S * 0.8), y = S * 0.1;
+      while (y < S * 0.58) { pts.push([x, y]); x += pr.range(-14, 14); y += pr.range(8, 22); }
+      bolt = pts;
+    }
+  }
+  // precipitation
+  const k = w.kind;
+  if (k === 'snow') {
+    for (const p of particles) {
+      p.y += (10 + p.z * 26) * dt;
+      p.x += (state.wind * 4 * p.z + Math.sin(t * 1.3 + p.ph) * 8) * dt;
+      if (p.y > p.ground || p.x > S + 40) Object.assign(p, spawn(pr, false), { x: p.x > S + 40 ? pr.range(-40, S) : p.x });
+      const s = 0.8 + p.z * 2.2;
+      ctx.fillStyle = `rgba(95,110,140,${0.22 * p.z})`; ctx.beginPath(); ctx.arc(p.x, p.y, s * 1.6, 0, 6.28); ctx.fill();  // cool shadow: visible on white
+      ctx.fillStyle = `rgba(255,255,255,${0.55 + 0.4 * p.z})`; ctx.beginPath(); ctx.arc(p.x, p.y, s, 0, 6.28); ctx.fill();
+    }
+  } else if (k === 'rain' || k === 'thunder' || k === 'drizzle') {
+    const light = k === 'drizzle', vx = state.wind * 8;
+    ctx.lineCap = 'round';
+    for (const p of particles) {
+      const vy = (light ? 140 : 320) + p.z * (light ? 80 : 280);
+      p.y += vy * dt; p.x += vx * dt;
+      if (p.y > p.ground) {
+        if (p.ground > scene.waterY + 2 && p.ground < scene.lakeBottom && !w.frozen) ripples.push({ x: p.x, y: p.ground, a: 0 });
+        Object.assign(p, spawn(pr, false));
+      }
+      const len = (light ? 3 : 7) + p.z * (light ? 4 : 12);
+      ctx.strokeStyle = w.phase === 'night' ? `rgba(200,210,235,${0.25 + 0.3 * p.z})` : `rgba(70,85,115,${0.2 + 0.35 * p.z})`;
+      ctx.lineWidth = 0.6 + p.z * 0.9;
+      ctx.beginPath(); ctx.moveTo(p.x, p.y); ctx.lineTo(p.x - vx / vy * len, p.y - len); ctx.stroke();
+    }
+    for (let i = ripples.length - 1; i >= 0; i--) {
+      const q = ripples[i]; q.a += dt * 1.8;
+      if (q.a >= 1) { ripples.splice(i, 1); continue; }
+      ctx.strokeStyle = rgba(PAPER, 0.6 * (1 - q.a)); ctx.lineWidth = 0.8;
+      ctx.beginPath(); ctx.ellipse(q.x, q.y, 1 + q.a * 7, 0.4 + q.a * 2, 0, 0, 6.28); ctx.stroke();
+    }
+  }
+  // fog
+  for (const f of fogs) {
+    f.x += (2 + state.wind) * f.k * dt;
+    if (f.x > S + 10) f.x = -f.img.width;
+    ctx.drawImage(f.img, f.x, f.y - f.img.height / 2);
+  }
+  // flash + bolt
+  if (flash > 0) {
+    ctx.fillStyle = `rgba(255,252,240,${flash * 0.45})`; ctx.fillRect(0, 0, S, S);
+    if (bolt && flash > 0.55) {
+      ctx.strokeStyle = `rgba(255,250,225,${flash})`; ctx.lineWidth = 2;
+      ctx.beginPath(); bolt.forEach(([x, y], i) => i ? ctx.lineTo(x, y) : ctx.moveTo(x, y)); ctx.stroke();
+    }
+    flash = Math.max(0, flash - dt * 3);
+  }
+  drawClock(ctx, P, false);
+}
+
+const DAYS = ['sön', 'mån', 'tis', 'ons', 'tor', 'fre', 'lör'];
+const MONTHS = ['jan', 'feb', 'mar', 'apr', 'maj', 'jun', 'jul', 'aug', 'sep', 'okt', 'nov', 'dec'];
+function drawClock(ctx, P, ambient) {
+  const d = new Date();
+  const hh = String(d.getHours()).padStart(2, '0'), mm = String(d.getMinutes()).padStart(2, '0');
+  const time = `${hh}:${mm}`;
+  const ink = ambient ? [220, 220, 220] : P.ink;
+  // A soft halo in the opposite tone keeps the text readable over clouds, snow and bright sky.
+  const lightInk = ink[0] + ink[1] + ink[2] > 380;
+  const halo = lightInk ? 'rgba(25,30,50,0.55)' : 'rgba(250,247,240,0.75)';
+  const TIME_Y = S * 0.345, INFO_Y = S * 0.46;
+  ctx.textAlign = 'center'; ctx.textBaseline = 'alphabetic';
+  ctx.font = `${S * 0.2}px Georgia, "Times New Roman", serif`;
+  if (!ambient) { ctx.shadowColor = halo; ctx.shadowBlur = 14; }
+  ctx.fillStyle = rgba(ink, ambient ? 1 : 0.9); ctx.fillText(time, S / 2, TIME_Y);
+  ctx.shadowBlur = 0;
+  if (!ambient) { ctx.fillStyle = rgba(ink, 0.22); ctx.fillText(time, S / 2 + 1.2, TIME_Y + 1.2); }  // ink bleed
+  ctx.font = `italic ${S * 0.048}px Georgia, "Times New Roman", serif`;
+  const label = KINDS.find(k => k[0] === state.kind)[1];
+  const temp = `${state.temp < 0 ? '−' : ''}${Math.abs(state.temp)}°`;
+  if (!ambient) { ctx.shadowColor = halo; ctx.shadowBlur = 8; }
+  ctx.fillStyle = rgba(ink, ambient ? 0.7 : 0.85);
+  ctx.fillText(`${DAYS[d.getDay()]} ${d.getDate()} ${MONTHS[d.getMonth()]}  ·  ${temp}  ${label.toLowerCase()}`, S / 2, INFO_Y);
+  ctx.shadowBlur = 0;
+}
+
+function drawAmbient(ctx) {
+  ctx.fillStyle = '#000'; ctx.fillRect(0, 0, S, S);
+  ctx.strokeStyle = 'rgba(150,150,160,0.55)'; ctx.lineWidth = 1;
+  for (const rg of [scene.mtn, scene.hill]) {
+    ctx.beginPath(); rg.slice(0, -2).forEach((p, i) => i ? ctx.lineTo(p.x, p.y) : ctx.moveTo(p.x, p.y)); ctx.stroke();
+  }
+  ctx.beginPath(); ctx.moveTo(0, scene.waterY); ctx.lineTo(S, scene.waterY); ctx.strokeStyle = 'rgba(150,150,160,0.3)'; ctx.stroke();
+  drawClock(ctx, scene.P, true);
+}
+
+// ---------------------------------------------------------------------------
+// UI
+// ---------------------------------------------------------------------------
+function chips(el, items, get, set) {
+  const root = document.getElementById(el);
+  for (const [id, name] of items) {
+    const b = document.createElement('button'); b.textContent = name; b.dataset.id = id;
+    b.onclick = () => { set(id); sync(); };
+    root.appendChild(b);
+  }
+  return () => root.querySelectorAll('button').forEach(b => b.setAttribute('aria-pressed', String(b.dataset.id === get())));
+}
+const syncs = [
+  chips('weather', KINDS, () => state.kind, v => state.kind = v),
+  chips('phase', PHASE_NAMES, () => state.phase, v => state.phase = v),
+  chips('mode', [['on', 'Aktiv'], ['amb', 'Ambient (alltid på)']], () => state.ambient ? 'amb' : 'on', v => state.ambient = v === 'amb'),
+];
+function slider(id, out, fmt, set) {
+  const el = document.getElementById(id), o = document.getElementById(out);
+  const f = () => { set(+el.value); o.textContent = fmt(+el.value); };
+  el.oninput = () => { f(); sync(); }; f();
+}
+slider('temp', 'tempOut', v => `${v < 0 ? '−' : ''}${Math.abs(v)}°`, v => state.temp = v);
+slider('wind', 'windOut', v => `${v} m/s`, v => state.wind = v);
+slider('inten', 'intenOut', v => `${v} %`, v => { state.intensity = v / 100; makeParticles(); });
+
+const hours = new Date().getHours();
+state.phase = hours < 7 || hours >= 17 ? (hours >= 15 && hours < 17 ? 'dusk' : 'night') : hours < 9 ? 'dawn' : hours >= 14 ? 'dusk' : 'day';
+function sync() { syncs.forEach(s => s()); rebuild(); }
+sync();
+
+const ctx = document.getElementById('face').getContext('2d');
+let last = performance.now();
+function loop(now) {
+  const dt = Math.min(0.1, (now - last) / 1000); last = now;
+  frame(ctx, now / 1000, dt);
+  requestAnimationFrame(loop);
+}
+requestAnimationFrame(loop);
+</script>
+</body>
+</html>
